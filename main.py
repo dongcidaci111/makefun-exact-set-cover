@@ -41,7 +41,12 @@ def minimum_cover(universe_size, subset_masks):
                         key=lambda m: -m.bit_count())
     subsets = []
     for mask in candidates:
-        if not any(mask | bigger == bigger for bigger in subsets):
+        dominated = False
+        for bigger in subsets:
+            if mask | bigger == bigger:
+                dominated = True
+                break
+        if not dominated:
             subsets.append(mask)
     widest = subsets[0].bit_count()
 
@@ -97,7 +102,13 @@ def minimum_cover(universe_size, subset_masks):
     uncovered = everything
     picked = []
     while uncovered:
-        choice = max(subsets, key=lambda m: (m & uncovered).bit_count())
+        choice = 0
+        choice_gain = -1
+        for mask in subsets:
+            gain = (mask & uncovered).bit_count()
+            if gain > choice_gain:
+                choice_gain = gain
+                choice = mask
         picked.append(choice)
         uncovered &= ~choice
     idx = 0
@@ -122,8 +133,9 @@ def minimum_cover(universe_size, subset_masks):
         while depth < upper - 1:
             successors = {}
             for state in frontier:
-                branch_element = next(
-                    e for e in scarcest_first if state & element_bit[e])
+                for branch_element in scarcest_first:
+                    if state & element_bit[branch_element]:
+                        break
                 for mask in by_element[branch_element]:
                     nxt = state & ~mask
                     if nxt not in successors:
@@ -168,8 +180,9 @@ def minimum_cover(universe_size, subset_masks):
                 pool &= ~together[low.bit_length() - 1]
             if failed_at.get(uncovered, -1) >= left:
                 return False
-            branch_element = next(
-                e for e in order if uncovered & bits[e])
+            for branch_element in order:
+                if uncovered & bits[branch_element]:
+                    break
             for mask in branch_sets[branch_element]:
                 if can_cover(uncovered & ~mask, left - 1):
                     return True
