@@ -1,211 +1,212 @@
-"""Exact minimum set cover for a batch of instances, least CPU wins.
+"""Minimum set cover, exact, for a batch of small instances.
 
-Each instance gives a universe of U elements (U <= 40) and M subsets
-(M <= 64); the answer is the fewest subsets covering every element, or
--1 when some element is in no subset. Subsets are Python int bitmasks.
+Input batch: T instances; each has a universe of U <= 40 elements and
+M <= 64 subsets of it. Output per instance: the smallest number of
+subsets whose union is the whole universe, or -1 if some element
+belongs to no subset at all. Least CPU time wins, so the solver is
+built around cheap bitmask bounds:
 
-Method, per instance:
-- drop duplicate/empty subsets and any subset contained in another;
-- lower bound: the best of several greedy packings of elements no two
-  of which share a subset (each such element needs its own subset),
-  and U / largest subset size rounded up;
-- upper bound: greedy cover with redundant subsets removed, tightened
-  by a width-20 beam search over the same branching when the gap is
-  at least two;
-- exact proof by iterative deepening: depth-first decision search
-  "cover with at most K subsets" for K from the lower bound up,
-  branching on the uncovered element contained in the fewest subsets
-  (a static element order, which timed faster than re-picking the
-  scarcest element at every node), pruned by the packing bound, the
-  remaining-elements bound, and a memo of failed uncovered masks.
+* subsets become Python ints; duplicates, empty sets, and sets that
+  another set contains are discarded before anything else;
+* a packing bound: greedily collect elements pairwise sharing no
+  subset -- each collected element forces a distinct subset in any
+  cover, so the count is a lower bound (tried in a few orders);
+* a greedy cover, pruned of redundant members and tightened by a
+  width-20 beam search, gives the upper bound;
+* optimality is proved by asking, for K = lower bound, lower+1, ...,
+  whether K subsets can cover, via depth-first search that branches
+  on the scarcest uncovered element (static order; re-picking the
+  scarcest element at every node timed slower) and prunes with the
+  packing bound, a size bound, and a memo of failed uncovered masks.
 
-Reads the single file in MAKEFUN_INPUT_DIR (default /input) and writes
-one answer per line to the matching .out file in MAKEFUN_OUTPUT_DIR
-(default /output).
+The grader hands over one input file in MAKEFUN_INPUT_DIR (default
+/input); answers go one per line to the matching .out file in
+MAKEFUN_OUTPUT_DIR (default /output).
 """
 
 import os
 
 
-def solve(U, masks):
-    full = (1 << U) - 1
-    union = 0
-    for m in masks:
-        union |= m
-    if union != full:
+def minimum_cover(universe_size, subset_masks):
+    everything = (1 << universe_size) - 1
+    reachable = 0
+    for mask in subset_masks:
+        reachable |= mask
+    if reachable != everything:
         return -1
-    ms = sorted({m for m in masks if m}, key=lambda m: -m.bit_count())
-    kept = []
-    for m in ms:
-        for k in kept:
-            if m | k == k:
-                break
-        else:
-            kept.append(m)
-    ms = kept
-    maxsize = ms[0].bit_count()
-    cover = [[] for _ in range(U)]
-    for m in ms:
-        mm = m
-        while mm:
-            l = mm & -mm
-            cover[l.bit_length() - 1].append(m)
-            mm ^= l
-    co = []
-    for e in range(U):
-        c = 0
-        for m in cover[e]:
-            c |= m
-        co.append(c)
-    order = sorted(range(U), key=lambda e: len(cover[e]))
-    bits = [1 << e for e in range(U)]
 
-    def packing(unc):
-        cnt = 0
-        m = unc
-        while m:
-            l = m & -m
-            cnt += 1
-            m &= ~co[l.bit_length() - 1]
-        return cnt
+    # Largest first, so the dominance sweep only compares a set
+    # against sets at least as big as it.
+    candidates = sorted({m for m in subset_masks if m},
+                        key=lambda m: -m.bit_count())
+    subsets = []
+    for mask in candidates:
+        if not any(mask | bigger == bigger for bigger in subsets):
+            subsets.append(mask)
+    widest = subsets[0].bit_count()
 
-    # Lower bound: best packing over a few element orders at the root.
-    lb = packing(full)
-    for ord_ in (order, sorted(range(U), key=lambda e: co[e].bit_count()),
-                 list(range(U - 1, -1, -1))):
-        m = full
-        cnt = 0
-        for e in ord_:
-            if m & bits[e]:
-                cnt += 1
-                m &= ~co[e]
-                if not m:
+    # by_element[e]: subsets containing e, widest first.
+    # together[e]: every element sharing some subset with e.
+    by_element = [[] for _ in range(universe_size)]
+    for mask in subsets:
+        rest = mask
+        while rest:
+            low = rest & -rest
+            by_element[low.bit_length() - 1].append(mask)
+            rest ^= low
+    together = []
+    for e in range(universe_size):
+        merged = 0
+        for mask in by_element[e]:
+            merged |= mask
+        together.append(merged)
+    scarcest_first = sorted(range(universe_size),
+                            key=lambda e: len(by_element[e]))
+    element_bit = [1 << e for e in range(universe_size)]
+
+    def packing_count(uncovered):
+        # Greedy maximal set of pairwise-incompatible elements.
+        taken = 0
+        pool = uncovered
+        while pool:
+            low = pool & -pool
+            taken += 1
+            pool &= ~together[low.bit_length() - 1]
+        return taken
+
+    lower = packing_count(everything)
+    alternate_orders = (
+        scarcest_first,
+        sorted(range(universe_size), key=lambda e: together[e].bit_count()),
+        list(range(universe_size - 1, -1, -1)),
+    )
+    for ordering in alternate_orders:
+        pool = everything
+        taken = 0
+        for e in ordering:
+            if pool & element_bit[e]:
+                taken += 1
+                pool &= ~together[e]
+                if not pool:
                     break
-        if cnt > lb:
-            lb = cnt
-    b = -(-U // maxsize)
-    if b > lb:
-        lb = b
+        lower = max(lower, taken)
+    lower = max(lower, -(-universe_size // widest))
 
-    # Greedy upper bound, then drop redundant chosen subsets.
-    unc = full
-    chosen = []
-    while unc:
-        best = 0
-        bestc = -1
-        for m in ms:
-            c = (m & unc).bit_count()
-            if c > bestc:
-                bestc = c
-                best = m
-        chosen.append(best)
-        unc &= ~best
-    i = 0
-    while i < len(chosen):
-        rest = 0
-        for j, m in enumerate(chosen):
-            if j != i:
-                rest |= m
-        if rest == full:
-            chosen.pop(i)
+    # Greedy cover: repeatedly take the subset covering the most
+    # still-uncovered elements, then drop any member the rest cover.
+    uncovered = everything
+    picked = []
+    while uncovered:
+        choice = max(subsets, key=lambda m: (m & uncovered).bit_count())
+        picked.append(choice)
+        uncovered &= ~choice
+    idx = 0
+    while idx < len(picked):
+        others = 0
+        for j, mask in enumerate(picked):
+            if j != idx:
+                others |= mask
+        if others == everything:
+            picked.pop(idx)
         else:
-            i += 1
-    ub = len(chosen)
-    if lb >= ub:
-        return ub
+            idx += 1
+    upper = len(picked)
+    if lower >= upper:
+        return upper
 
-    # Beam search for a tighter upper bound when the gap allows it:
-    # states are uncovered masks, kept by packing bound then size, and
-    # any state that cannot beat the current upper bound is dropped.
-    if ub - lb >= 2:
-        states = {full}
+    # Beam search: keep the 20 uncovered masks per depth whose
+    # packing bound leaves the most room under the upper bound.
+    if upper - lower >= 2:
+        frontier = {everything}
         depth = 0
-        while depth < ub - 1:
-            nxt = {}
-            for u in states:
-                for e in order:
-                    if u & bits[e]:
-                        break
-                for m in cover[e]:
-                    r = u & ~m
-                    if r not in nxt:
-                        nxt[r] = packing(r) if r else 0
+        while depth < upper - 1:
+            successors = {}
+            for state in frontier:
+                branch_element = next(
+                    e for e in scarcest_first if state & element_bit[e])
+                for mask in by_element[branch_element]:
+                    nxt = state & ~mask
+                    if nxt not in successors:
+                        successors[nxt] = packing_count(nxt) if nxt else 0
             depth += 1
-            if 0 in nxt:
-                ub = depth
+            if 0 in successors:
+                upper = depth
                 break
-            items = [(u, v) for u, v in nxt.items() if depth + v < ub]
-            if not items:
+            promising = [(s, v) for s, v in successors.items()
+                         if depth + v < upper]
+            if not promising:
                 break
-            items.sort(key=lambda kv: (kv[1], kv[0].bit_count()))
-            states = {u for u, _ in items[:20]}
-        if lb >= ub:
-            return ub
+            promising.sort(key=lambda sv: (sv[1], sv[0].bit_count()))
+            frontier = {s for s, _ in promising[:20]}
+        if lower >= upper:
+            return upper
 
-    cover_t = [tuple(c) for c in cover]
-    order_t = tuple(order)
-    bits_t = tuple(bits)
-    co_t = tuple(co)
-    for K in range(lb, ub):
-        memo = {}
+    branch_sets = [tuple(lst) for lst in by_element]
+    order_tuple = tuple(scarcest_first)
+    bit_tuple = tuple(element_bit)
+    together_tuple = tuple(together)
 
-        def dfs(unc, k, cover_t=cover_t, order=order_t, bits=bits_t,
-                co=co_t, memo=memo, maxsize=maxsize):
-            if not unc:
+    for budget in range(lower, upper):
+        failed_at = {}
+
+        def can_cover(uncovered, left,
+                      branch_sets=branch_sets, order=order_tuple,
+                      bits=bit_tuple, together=together_tuple,
+                      failed_at=failed_at, widest=widest):
+            if not uncovered:
                 return True
-            if k == 0 or unc.bit_count() > k * maxsize:
+            if left == 0 or uncovered.bit_count() > left * widest:
                 return False
-            cnt = 0
-            m = unc
-            while m:
-                l = m & -m
-                cnt += 1
-                if cnt > k:
+            # Packing bound, with early exit once it exceeds budget.
+            taken = 0
+            pool = uncovered
+            while pool:
+                low = pool & -pool
+                taken += 1
+                if taken > left:
                     return False
-                m &= ~co[l.bit_length() - 1]
-            seen = memo.get(unc)
-            if seen is not None and seen >= k:
+                pool &= ~together[low.bit_length() - 1]
+            if failed_at.get(uncovered, -1) >= left:
                 return False
-            for e in order:
-                if unc & bits[e]:
-                    break
-            for s in cover_t[e]:
-                if dfs(unc & ~s, k - 1):
+            branch_element = next(
+                e for e in order if uncovered & bits[e])
+            for mask in branch_sets[branch_element]:
+                if can_cover(uncovered & ~mask, left - 1):
                     return True
-            seen = memo.get(unc)
-            if seen is None or k > seen:
-                memo[unc] = k
+            if failed_at.get(uncovered, -1) < left:
+                failed_at[uncovered] = left
             return False
 
-        if dfs(full, K):
-            return K
-    return ub
+        if can_cover(everything, budget):
+            return budget
+    return upper
 
 
-def main():
-    inp = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    out = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    name = os.listdir(inp)[0]
-    with open(inp + "/" + name, "rb") as f:
-        nums = list(map(int, f.read().split()))
+def run():
+    input_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    filename = os.listdir(input_dir)[0]
+    with open(os.path.join(input_dir, filename), "rb") as handle:
+        numbers = list(map(int, handle.read().split()))
     answers = []
-    i = 1
-    for _ in range(nums[0]):
-        U, M = nums[i], nums[i + 1]
-        i += 2
+    cursor = 1
+    for _ in range(numbers[0]):
+        universe_size, subset_total = numbers[cursor], numbers[cursor + 1]
+        cursor += 2
         masks = []
-        for _ in range(M):
-            k = nums[i]
-            i += 1
-            m = 0
-            for e in nums[i:i + k]:
-                m |= 1 << e
-            i += k
-            masks.append(m)
-        answers.append(str(solve(U, masks)))
-    os.makedirs(out, exist_ok=True)
-    with open(out + "/" + name.rsplit(".", 1)[0] + ".out", "w") as f:
-        f.write("\n".join(answers) + "\n")
+        for _ in range(subset_total):
+            size = numbers[cursor]
+            cursor += 1
+            mask = 0
+            for element in numbers[cursor:cursor + size]:
+                mask |= 1 << element
+            cursor += size
+            masks.append(mask)
+        answers.append(str(minimum_cover(universe_size, masks)))
+    os.makedirs(output_dir, exist_ok=True)
+    output_name = filename.rsplit(".", 1)[0] + ".out"
+    with open(os.path.join(output_dir, output_name), "w") as handle:
+        handle.write("\n".join(answers) + "\n")
 
 
-main()
+run()
